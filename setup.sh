@@ -50,4 +50,4 @@ sudo ufw allow 2096/tcp      # Trojan TLS
 sudo ufw allow 4427/tcp      # VMESS + TCP
 
 # UFW ကို ဖွင့်ပါမည်
-echo "y" | sudo ufw enable
+echo "Setup ပြီးပါပြီ..."
