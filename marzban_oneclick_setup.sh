@@ -212,7 +212,7 @@ fresh_install() {
     install_marzban_if_missing
 
     info "🔐 Generating SSL Certificates..."
-    curl -sL https://raw.githubusercontent.com/zinmyothan25/Marzban-Setup/refs/heads/main/essl.sh -o /tmp/essl.sh
+    curl -sL https://raw.githubusercontent.com/relax99099/newvps/refs/heads/main/essl.sh -o /tmp/essl.sh
     chmod +x /tmp/essl.sh
     bash /tmp/essl.sh "$DOMAIN" "$EMAIL"
     rm -f /tmp/essl.sh
