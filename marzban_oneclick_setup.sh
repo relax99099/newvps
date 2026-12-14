@@ -78,7 +78,26 @@ systemctl enable --now cron > /dev/null 2>&1 || service cron start > /dev/null 2
 install_marzban_if_missing() {
     if [[ ! -f "$MARZBAN_HOME/docker-compose.yml" ]]; then
         info "🚀 Installing Marzban..."
-        bash -c "$(curl -sL https://github.com/Gozargah/Marzban-scripts/raw/master/marzban.sh)" @ install
+        # Official installer ends by following container logs forever
+        # ("Press CTRL+C to quit") — run it in background and stop it
+        # ourselves once the panel is actually up.
+        bash -c "$(curl -sL https://github.com/Gozargah/Marzban-scripts/raw/master/marzban.sh)" @ install < /dev/null &
+        local installer_pid=$! i
+        for i in $(seq 1 300); do
+            if ! kill -0 "$installer_pid" 2>/dev/null; then
+                break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Status}}' marzban-marzban-1 2>/dev/null)" == "running" ]] \
+               && ss -tln 2>/dev/null | grep -q ':8000 '; then
+                sleep 5
+                kill -INT "$installer_pid" 2>/dev/null
+                sleep 2
+                kill "$installer_pid" 2>/dev/null
+                break
+            fi
+            sleep 3
+        done
+        wait "$installer_pid" 2>/dev/null
         CHANGED=1
     else
         echo "✅ Marzban already installed."
