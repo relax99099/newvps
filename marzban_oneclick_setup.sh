@@ -1,6 +1,8 @@
 #!/bin/bash
 #
-# Marzban One-Click v2 — Install / Restore / Fix / Backup-cron, all in one run.
+# Marzban One-Click v3 — Install / Restore / Fix / Backup, all in one run.
+# Usage: bash marzban_oneclick_setup.sh [install|restore <file>|fix|backup]
+#        (no argument = interactive menu; APK passes arguments, never pipes stdin)
 #   [1] Fresh install   — Marzban + SSL + template + .env + Xray 26.10.21 + backup cron
 #   [2] Restore backup  — install (if needed) + restore backup file + auto-fix + backup cron
 #   [3] Fix only        — repair an existing panel (xray exec bit, compose mount,
@@ -44,7 +46,7 @@ cat << "EOF"
 ╚══════╝╚═╝     ╚═╝   ╚═╝
 EOF
 echo -e "\e[0m"
-echo "            Marzban One Line Setup v2"
+echo "            Marzban One Line Setup v3"
 echo "------------------------------------------------------------"
 
 if [[ $EUID -ne 0 ]]; then
@@ -52,8 +54,21 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-echo "📦 Checking necessary packages..."
-apt update -qq && apt install -y -qq curl socat wget sed psmisc unzip cron > /dev/null 2>&1
+MODE_ARG="${1:-}"
+BACKUP_ARG="${2:-}"
+case "$MODE_ARG" in
+    ""|1|2|3|4|install|restore|fix|backup) ;;
+    *) err "❌ Unknown mode: $MODE_ARG (use install|restore <file>|fix|backup)"; exit 1 ;;
+esac
+
+missing=""
+for c in curl socat wget sed unzip crontab; do
+    command -v "$c" > /dev/null 2>&1 || missing="$missing $c"
+done
+if [[ -n "$missing" ]]; then
+    echo "📦 Installing necessary packages:$missing"
+    apt update -qq && apt install -y -qq curl socat wget sed psmisc unzip cron > /dev/null 2>&1
+fi
 systemctl enable --now cron > /dev/null 2>&1 || service cron start > /dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
@@ -137,11 +152,15 @@ fix_all() {
 }
 
 ensure_backup_cron() {
-    if crontab -l 2>/dev/null | grep -q "marzban backup"; then
+    # Exactly one nightly backup line — drop duplicates from double installs.
+    local current cleaned
+    current=$(crontab -l 2>/dev/null)
+    cleaned=$(echo "$current" | grep -v "marzban backup" | grep -v '^$')
+    if [[ "$current" == *"$BACKUP_CRON"* ]] && [[ $(echo "$current" | grep -c "marzban backup") -eq 1 ]]; then
         echo "✅ Backup cron already set."
     else
-        ( crontab -l 2>/dev/null; echo "$BACKUP_CRON" ) | crontab -
-        ok "✅ Backup cron added: $BACKUP_CRON"
+        { [[ -n "$cleaned" ]] && echo "$cleaned"; echo "$BACKUP_CRON"; } | crontab -
+        ok "✅ Backup cron set: $BACKUP_CRON"
     fi
 }
 
@@ -153,17 +172,27 @@ restart_panel() {
 }
 
 restart_and_verify() {
+    # Final guard: whatever replaced xray-new after fix_all (second script
+    # run, reinstall step), the exec bit must be on before the panel starts.
+    [[ -f "$MARZBAN_DATA/xray-new" ]] && chmod +x "$MARZBAN_DATA/xray-new"
     if [[ $CHANGED -eq 1 ]]; then
         info "🔄 Restarting Marzban..."
         restart_panel
     fi
     info "🔍 Verifying panel health..."
-    local i state
-    for i in $(seq 1 30); do
+    local i state repaired=0
+    for i in $(seq 1 40); do
         state=$(docker inspect -f '{{.State.Status}}' marzban-marzban-1 2>/dev/null)
         if [[ "$state" == "running" ]] && ss -tln 2>/dev/null | grep -q ':8000 '; then
             ok "✅ Marzban is UP — panel port 8000 listening."
             break
+        fi
+        # Crash-loop auto-repair once: exec bit + restart (restore incident).
+        if [[ "$state" == "restarting" && $repaired -eq 0 && $i -ge 4 ]]; then
+            info "🔧 Container crash-looping — auto-repair (xray exec bit + restart)..."
+            [[ -f "$MARZBAN_DATA/xray-new" ]] && chmod +x "$MARZBAN_DATA/xray-new"
+            restart_panel
+            repaired=1
         fi
         sleep 3
     done
@@ -195,18 +224,25 @@ update_env() {
 # [1] Fresh install
 # ---------------------------------------------------------------------------
 fresh_install() {
-    read -p "Enter Domain Name (e.g., mar.example.com): " DOMAIN
-    while [[ -z "$DOMAIN" ]]; do
-        err "Domain Name မဖြစ်မနေ ထည့်ပေးရပါမည်!"
-        read -p "Enter Domain Name (e.g., mar.example.com): " DOMAIN
-    done
-    read -p "Enter Email for SSL (Press Enter for default): " EMAIL
+    # Answers may come from environment (APK): DOMAIN EMAIL BOT_TOKEN
+    # ADMIN_ID SUB_TITLE ADMIN_USER ADMIN_PASS — prompts only fill gaps.
+    DOMAIN="${DOMAIN:-}"; EMAIL="${EMAIL:-}"; BOT_TOKEN="${BOT_TOKEN:-}"
+    ADMIN_ID="${ADMIN_ID:-}"; SUB_TITLE="${SUB_TITLE:-}"
+    ADMIN_USER="${ADMIN_USER:-}"; ADMIN_PASS="${ADMIN_PASS:-}"
+    if [[ -z "$DOMAIN" ]]; then
+        read -p "Enter Domain Name (e.g., mar.example.com): " DOMAIN || true
+    fi
+    if [[ -z "$DOMAIN" ]]; then
+        err "❌ Domain Name မဖြစ်မနေ ထည့်ပေးရပါမည်!"
+        exit 1
+    fi
+    [[ -z "$EMAIL" ]] && { read -p "Enter Email for SSL (Press Enter for default): " EMAIL || true; }
     [[ -z "$EMAIL" ]] && EMAIL="admin@${DOMAIN}"
-    read -p "Enter Telegram Bot Token: " BOT_TOKEN
-    read -p "Enter Telegram Admin ID: " ADMIN_ID
-    read -p "Enter Subscription Title: " SUB_TITLE
-    read -p "Create Admin Username: " ADMIN_USER
-    read -s -p "Create Admin Password: " ADMIN_PASS
+    [[ -z "$BOT_TOKEN" ]] && { read -p "Enter Telegram Bot Token: " BOT_TOKEN || true; }
+    [[ -z "$ADMIN_ID" ]] && { read -p "Enter Telegram Admin ID: " ADMIN_ID || true; }
+    [[ -z "$SUB_TITLE" ]] && { read -p "Enter Subscription Title: " SUB_TITLE || true; }
+    [[ -z "$ADMIN_USER" ]] && { read -p "Create Admin Username: " ADMIN_USER || true; }
+    [[ -z "$ADMIN_PASS" ]] && { read -s -p "Create Admin Password: " ADMIN_PASS || true; }
     echo -e "\n--------------------------------------------------"
 
     install_marzban_if_missing
@@ -240,7 +276,16 @@ fresh_install() {
     restart_and_verify
 
     info "👤 Creating Admin User..."
-    marzban cli admin create --username "$ADMIN_USER" --password "$ADMIN_PASS" --sudo || echo "Admin setup skipped (may already exist)."
+    if [[ -n "$ADMIN_USER" && -n "$ADMIN_PASS" ]]; then
+        # Host wrapper drops --password; create inside the container instead.
+        MARZBAN_ADMIN_PASSWORD="$ADMIN_PASS" docker exec -i -e MARZBAN_ADMIN_PASSWORD \
+            marzban-marzban-1 marzban-cli admin create --username "$ADMIN_USER" --sudo \
+            <<< $'\n\n' > /dev/null 2>&1 \
+            && ok "✅ Admin '$ADMIN_USER' created." \
+            || echo "Admin setup skipped (may already exist)."
+    else
+        echo "Admin setup skipped (no username/password given)."
+    fi
 
     echo "--------------------------------------------------"
     ok "✅ Setup အောင်မြင်စွာ ပြီးဆုံးပါပြီ!"
@@ -254,12 +299,15 @@ fresh_install() {
 # ---------------------------------------------------------------------------
 restore_backup() {
     local default_file
-    default_file=$(ls -t /root/backup_*.tar.gz /root/*.tar.gz /root/*.zip "$MARZBAN_HOME"/backup/*.tar.gz 2>/dev/null | head -1)
-    if [[ -n "$default_file" ]]; then
-        read -p "Backup file path [Enter = $default_file]: " BACKUP_FILE
-        [[ -z "$BACKUP_FILE" ]] && BACKUP_FILE="$default_file"
-    else
-        read -p "Backup file path (upload it to the VPS first, e.g. /root/backup.tar.gz): " BACKUP_FILE
+    BACKUP_FILE="$BACKUP_ARG"
+    if [[ -z "$BACKUP_FILE" ]]; then
+        default_file=$(ls -t /root/backup_*.tar.gz /root/*.tar.gz /root/*.zip "$MARZBAN_HOME"/backup/*.tar.gz 2>/dev/null | head -1)
+        if [[ -n "$default_file" ]]; then
+            read -p "Backup file path [Enter = $default_file]: " BACKUP_FILE || true
+            [[ -z "$BACKUP_FILE" ]] && BACKUP_FILE="$default_file"
+        else
+            read -p "Backup file path (upload it to the VPS first, e.g. /root/backup.tar.gz): " BACKUP_FILE || true
+        fi
     fi
     if [[ ! -f "$BACKUP_FILE" ]]; then
         err "❌ Backup file မတွေ့ပါ: $BACKUP_FILE"
@@ -309,6 +357,7 @@ restore_backup() {
     fi
     [[ -f "$src/.env" && ! -d "$tmp/opt/marzban" ]] && cp -a "$src/.env" "$MARZBAN_HOME/.env" 2>/dev/null
     rm -rf "$tmp"
+    [[ -f "$MARZBAN_DATA/xray-new" ]] && chmod +x "$MARZBAN_DATA/xray-new"
     CHANGED=1
     ok "✅ Backup data restored."
 
@@ -345,15 +394,42 @@ fix_only() {
 }
 
 # ---------------------------------------------------------------------------
-# Menu
+# [4] Backup now
 # ---------------------------------------------------------------------------
-echo "ဘာလုပ်ချင်ပါသလဲ?"
-echo "  [1] Fresh install (အသစ် တင်မယ်)"
-echo "  [2] Restore from backup file (backup ပြန်ထည့်မယ်)"
-echo "  [3] Fix only (ပြဿနာပဲ ပြင်မယ်)"
-read -p "Choose [1/2/3] (default 1): " MODE
+backup_now() {
+    if [[ ! -f "$MARZBAN_HOME/docker-compose.yml" ]]; then
+        err "❌ Marzban မတွေ့ပါ — backup လုပ်စရာ မရှိပါ။"
+        exit 1
+    fi
+    [[ -f "$MARZBAN_DATA/xray-new" ]] && chmod +x "$MARZBAN_DATA/xray-new"
+    info "💾 Creating backup..."
+    marzban backup
+    local latest
+    latest=$(ls -t "$MARZBAN_HOME"/backup/*.tar.gz /root/backup_*.tar.gz 2>/dev/null | head -1)
+    if [[ -n "$latest" ]]; then
+        ok "✅ Backup done: $latest ($(du -h "$latest" | cut -f1))"
+    else
+        err "⚠️ Backup file မတွေ့ပါ — marzban backup output ကို စစ်ပါ။"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Menu / dispatch (argument wins; menu only when interactive)
+# ---------------------------------------------------------------------------
+MODE="$MODE_ARG"
+if [[ -z "$MODE" ]]; then
+    echo "ဘာလုပ်ချင်ပါသလဲ?"
+    echo "  [1] Fresh install (အသစ် တင်မယ်)"
+    echo "  [2] Restore from backup file (backup ပြန်ထည့်မယ်)"
+    echo "  [3] Fix only (ပြဿနာပဲ ပြင်မယ်)"
+    echo "  [4] Backup now (အခု backup ယူမယ်)"
+    read -p "Choose [1/2/3/4]: " MODE || true
+fi
 case "$MODE" in
-    2) restore_backup ;;
-    3) fix_only ;;
-    *) fresh_install ;;
+    1|install) fresh_install ;;
+    2|restore) restore_backup ;;
+    3|fix)     fix_only ;;
+    4|backup)  backup_now ;;
+    *) err "❌ Mode မမှန်ပါ: '$MODE' (1/2/3/4)"; exit 1 ;;
 esac
